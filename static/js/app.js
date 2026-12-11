@@ -52,6 +52,10 @@
 
   async function apiFetch(url, options = {}) {
     const res = await fetch(url, options);
+    if (res.status === 401 && PAGE !== 'login') {
+      window.location.href = '/login';
+      throw new Error('Authentication required');
+    }
     const contentType = res.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await res.json() : await res.text();
     if (!res.ok) {
@@ -112,6 +116,13 @@
     if (wbNotice) wbNotice.classList.toggle('hidden', u.role !== 'citizen');
   }
 
+  async function loadSessionOnly() {
+    const authData = await apiFetch('/api/auth/session');
+    state.user = authData.user;
+    state.personas = authData.personas || [];
+    applyActiveUserUI();
+  }
+
   async function loadSessionAndMeta() {
     const [authData, metaData] = await Promise.all([
       apiFetch('/api/auth/session'),
@@ -123,7 +134,7 @@
     applyActiveUserUI();
   }
 
-  async function switchPersona(userId) {
+  async function switchPersona(userId, redirectOnLogin = true) {
     const data = await apiFetch('/api/auth/switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -131,8 +142,25 @@
     });
     state.user = data.user;
     applyActiveUserUI();
-    showToast(`Switched to ${state.user.full_name} (${state.user.role})`, 'success');
-    await refreshActivePage();
+    showToast(`Signed in as ${state.user.full_name} (${state.user.role})`, 'success');
+    if (PAGE === 'login' && redirectOnLogin) {
+      window.location.href = '/dashboard';
+      return;
+    }
+    if (PAGE !== 'login') {
+      window.location.reload();
+    }
+  }
+
+  async function demoLoginRole(role) {
+    const data = await apiFetch('/api/demo-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    });
+    state.user = data.user;
+    showToast(`Signed in as ${state.user.full_name} (${state.user.role})`, 'success');
+    window.location.href = '/dashboard';
   }
 
   function bindGlobalEvents() {
@@ -421,6 +449,12 @@
   // ========================================================================
   function initLoginPage() {
     renderLoginPersonas();
+    document.querySelectorAll('[data-demo-role]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        demoLoginRole(btn.getAttribute('data-demo-role')).catch((err) => showToast(err.message, 'error'));
+      });
+    });
+
     document.getElementById('auth-tab-login')?.addEventListener('click', () => {
       document.getElementById('auth-login-form')?.classList.remove('hidden');
       document.getElementById('auth-register-form')?.classList.add('hidden');
@@ -446,9 +480,8 @@
           }),
         });
         state.user = data.user;
-        applyActiveUserUI();
-        renderLoginPersonas();
         showToast(`Signed in as ${state.user.full_name}`, 'success');
+        window.location.href = '/dashboard';
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -457,7 +490,7 @@
     document.getElementById('auth-register-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
-        await apiFetch('/api/auth/register', {
+        const data = await apiFetch('/api/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -467,9 +500,8 @@
             password: document.getElementById('reg-password').value,
           }),
         });
-        await loadSessionAndMeta();
-        renderLoginPersonas();
-        showToast(`Registered & signed in as ${state.user.full_name}`, 'success');
+        showToast(`Registered & signed in as ${data.user.full_name}`, 'success');
+        window.location.href = '/dashboard';
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -1251,9 +1283,13 @@
   async function bootstrap() {
     bindGlobalEvents();
     try {
+      if (PAGE === 'login') {
+        await loadSessionOnly();
+        initLoginPage();
+        return;
+      }
       await loadSessionAndMeta();
-      if (PAGE === 'login') await initLoginPage();
-      else if (PAGE === 'dashboard') await initDashboardPage();
+      if (PAGE === 'dashboard') await initDashboardPage();
       else if (PAGE === 'reports') await initReportsPage();
       else if (PAGE === 'file-fir') initFileFirPage();
       else if (PAGE === 'workbench') await initWorkbenchPage();

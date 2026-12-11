@@ -98,12 +98,45 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 </head>
 <body data-page="{{ active_page }}" class="bg-light-background text-light-on-background font-body antialiased">
+
+  {% if active_page == 'login' %}
+  <!-- Standalone Clean Login & Role-Switcher Layout (No Authenticated Sidebar/Topbar) -->
+  <div class="min-h-screen flex flex-col justify-between bg-light-background">
+    <header class="bg-sidebar text-on-sidebar border-b border-sidebar-hover px-gutter-lg py-gutter-md">
+      <div class="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-gutter-md">
+        <div class="flex items-center gap-gutter-sm">
+          <div class="w-9 h-9 rounded bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-title-lg" aria-hidden="true">shield_lock</span>
+          </div>
+          <div>
+            <p class="font-title text-title-lg text-on-sidebar">CivicShield</p>
+            <p class="font-label text-label-sm text-on-sidebar-muted">Crime Reporting &amp; Management System · 9-Table 3NF</p>
+          </div>
+        </div>
+        <span class="px-gutter-sm py-gutter-xs rounded-full bg-sidebar-hover text-on-sidebar-muted font-mono text-mono-sm">Authentication Required</span>
+      </div>
+    </header>
+
+    <main class="flex-1 flex items-center justify-center p-gutter-lg">
+      <div class="max-w-6xl w-full">
+        {% block login_content %}{% endblock %}
+      </div>
+    </main>
+
+    <footer class="border-t border-light-outline-variant bg-light-surface-container-lowest px-gutter-lg py-gutter-md text-center font-mono text-mono-sm text-light-on-surface-variant">
+      CivicShield · SQLite 3NF Relational Core · Secure Session Authentication
+    </footer>
+  </div>
+
+  {% else %}
+  <!-- Authenticated Multi-Page Application Shell -->
+  {% set role = current_user.get('role', '') %}
   <div class="min-h-screen flex">
 
     <!-- Mobile Sidebar Backdrop -->
     <div id="sidebar-backdrop" class="hidden fixed inset-0 z-40 bg-sidebar/60 lg:hidden"></div>
 
-    <!-- Persistent Left Navigation Sidebar (CivicShield) -->
+    <!-- Persistent Left Navigation Sidebar -->
     <aside id="app-sidebar" class="fixed inset-y-0 left-0 z-50 w-64 shrink-0 bg-sidebar text-on-sidebar min-h-screen flex flex-col justify-between p-gutter-md transform -translate-x-full lg:translate-x-0 lg:static transition-transform duration-150">
       <div class="space-y-gutter-lg">
         <a href="/dashboard" class="flex items-center gap-gutter-sm px-gutter-sm py-gutter-xs">
@@ -118,32 +151,34 @@
 
         <nav aria-label="Main navigation" class="space-y-gutter-xs">
           {% set nav_items = [
-            ('dashboard', '/dashboard', 'dashboard', 'Dashboard'),
-            ('reports', '/reports', 'folder_open', 'FIR Directory'),
-            ('file-fir', '/file-fir', 'note_add', 'File New FIR'),
-            ('workbench', '/workbench', 'biotech', 'Investigation Workbench'),
-            ('db-manager', '/db-manager', 'table_chart', 'Database Manager (9 Tables)'),
-            ('sql-console', '/sql-console', 'terminal', 'Live SQL Console')
+            ('dashboard', '/dashboard', 'dashboard', 'Dashboard', ['citizen', 'officer', 'admin']),
+            ('reports', '/reports', 'folder_open', 'FIR Directory', ['citizen', 'officer', 'admin']),
+            ('file-fir', '/file-fir', 'note_add', 'File New FIR', ['citizen', 'officer', 'admin']),
+            ('workbench', '/workbench', 'biotech', 'Investigation Workbench', ['officer', 'admin']),
+            ('db-manager', '/db-manager', 'table_chart', 'Database Manager (9 Tables)', ['admin']),
+            ('sql-console', '/sql-console', 'terminal', 'Live SQL Console', ['admin'])
           ] %}
-          {% for key, href, icon, label in nav_items %}
-          <a href="{{ href }}" {% if active_page == key %}aria-current="page"{% endif %} class="flex items-center gap-gutter-sm px-gutter-sm py-gutter-sm rounded font-label text-label-lg transition-colors duration-state-change {{ 'bg-light-primary text-light-on-primary' if active_page == key else 'text-on-sidebar-muted hover:bg-sidebar-hover hover:text-on-sidebar' }}">
-            <span class="material-symbols-outlined text-title-lg shrink-0" aria-hidden="true">{{ icon }}</span>
-            <span>{{ label }}</span>
-          </a>
+          {% for key, href, icon, label, allowed_roles in nav_items %}
+            {% if role in allowed_roles %}
+            <a href="{{ href }}" {% if active_page == key %}aria-current="page"{% endif %} class="flex items-center gap-gutter-sm px-gutter-sm py-gutter-sm rounded font-label text-label-lg transition-colors duration-state-change {{ 'bg-light-primary text-light-on-primary' if active_page == key else 'text-on-sidebar-muted hover:bg-sidebar-hover hover:text-on-sidebar' }}">
+              <span class="material-symbols-outlined text-title-lg shrink-0" aria-hidden="true">{{ icon }}</span>
+              <span>{{ label }}</span>
+            </a>
+            {% endif %}
           {% endfor %}
         </nav>
       </div>
 
       <div class="space-y-gutter-sm pt-gutter-md border-t border-sidebar-hover">
         <div class="px-gutter-sm">
-          <label for="role-select" class="block font-mono text-mono-sm text-on-sidebar-muted mb-1">Quick Role Switcher</label>
+          <label for="role-select" class="block font-mono text-mono-sm text-on-sidebar-muted mb-1">Switch Role</label>
           <select id="role-select" class="w-full rounded border border-sidebar-hover bg-sidebar-hover text-on-sidebar font-mono text-mono-sm px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-light-primary">
-            <option value="2">Loading...</option>
+            <option value="{{ current_user.get('user_id', '') }}">{{ current_user.get('full_name', 'Loading...') }}</option>
           </select>
         </div>
-        <a href="/login" {% if active_page == 'login' %}aria-current="page"{% endif %} class="flex items-center gap-gutter-sm px-gutter-sm py-gutter-sm rounded font-label text-label-lg transition-colors duration-state-change {{ 'bg-light-primary text-light-on-primary' if active_page == 'login' else 'text-on-sidebar-muted hover:bg-sidebar-hover hover:text-on-sidebar' }}">
-          <span class="material-symbols-outlined text-title-lg" aria-hidden="true">swap_horiz</span>
-          <span>Login / Role Switcher</span>
+        <a href="/logout" class="flex items-center gap-gutter-sm px-gutter-sm py-gutter-sm rounded font-label text-label-lg text-red-300 hover:bg-sidebar-hover hover:text-red-200 transition-colors duration-state-change">
+          <span class="material-symbols-outlined text-title-lg" aria-hidden="true">logout</span>
+          <span>Logout</span>
         </a>
       </div>
     </aside>
@@ -163,10 +198,14 @@
           <form id="global-search-form" class="hidden sm:block">
             <input id="global-fir-search" type="search" placeholder="Search FIR # (e.g. FIR-2026-0101)..." aria-label="Global FIR search" class="w-56 md:w-64 rounded border border-light-outline-variant bg-light-background px-gutter-md py-gutter-xs font-mono text-mono-sm text-light-on-surface">
           </form>
-          <span id="nav-role-pill" class="px-gutter-sm py-gutter-xs rounded-full bg-light-primary-container text-light-on-primary-container font-label text-label-sm">Officer</span>
-          <a href="/login" class="flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-light-surface-container-low border border-light-outline-variant hover:border-light-primary transition-colors">
+          <span id="nav-role-pill" class="px-gutter-sm py-gutter-xs rounded-full bg-light-primary-container text-light-on-primary-container font-label text-label-sm">{{ role|capitalize }}</span>
+          <div class="flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-light-surface-container-low border border-light-outline-variant">
             <span class="w-2 h-2 rounded-full bg-emerald" aria-hidden="true"></span>
-            <span id="global-persona-label" class="font-mono text-mono-sm text-light-on-surface">Loading session...</span>
+            <span id="global-persona-label" class="font-mono text-mono-sm text-light-on-surface">{{ current_user.get('full_name', '') }} · Verified</span>
+          </div>
+          <a href="/logout" id="topbar-logout-btn" class="inline-flex items-center gap-1 px-gutter-sm py-gutter-xs rounded border border-light-outline-variant bg-light-background text-light-error font-label text-label-sm hover:bg-light-error-container transition-colors">
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">logout</span>
+            <span>Logout</span>
           </a>
         </div>
       </header>
@@ -178,6 +217,7 @@
     </div>
 
   </div>
+  {% endif %}
 
   <!-- Toast Container -->
   <div id="toast-container" class="fixed bottom-6 right-6 z-[70] flex flex-col gap-2 max-w-md"></div>

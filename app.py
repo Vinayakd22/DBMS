@@ -5,9 +5,10 @@ import sqlite3
 import time
 import uuid
 from collections import deque
+from functools import wraps
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
@@ -239,8 +240,10 @@ def timed_fetchone(conn: sqlite3.Connection, label: str, sql: str, params: tuple
 
 
 def get_active_user(conn: sqlite3.Connection) -> dict:
-    """Resolve current active user from Flask session or default to Insp. Arjun Mehta (user_id=2)."""
-    uid = session.get("user_id", 2)
+    """Resolve current active user from Flask session; return empty dict if unauthenticated."""
+    uid = session.get("user_id")
+    if not uid:
+        return {}
     sql = """
         SELECT u.user_id, u.full_name, u.email, u.phone, u.role, u.is_verified, u.created_at,
                o.officer_id, o.badge_number, o.rank, o.specialization, o.station_id, o.active_case_count,
@@ -252,10 +255,55 @@ def get_active_user(conn: sqlite3.Connection) -> dict:
     """
     user = timed_fetchone(conn, "Load User Profile", sql, (uid,))
     if not user:
-        user = timed_fetchone(conn, "Load Default Officer", sql, (2,))
-    if user:
-        session["user_id"] = user["user_id"]
-    return user or {}
+        session.pop("user_id", None)
+        return {}
+    return user
+
+
+def _resolve_session_user() -> dict:
+    """Fetch current logged-in user without keeping a DB connection open."""
+    if not session.get("user_id"):
+        return {}
+    conn = get_db()
+    try:
+        return get_active_user(conn)
+    finally:
+        conn.close()
+
+
+@app.context_processor
+def inject_current_user():
+    return {"current_user": _resolve_session_user()}
+
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        user = _resolve_session_user()
+        if not user:
+            if request.path.startswith("/api/"):
+                return jsonify({"error": "Authentication required"}), 401
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def roles_required(*allowed_roles: str):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            user = _resolve_session_user()
+            if not user:
+                if request.path.startswith("/api/"):
+                    return jsonify({"error": "Authentication required"}), 401
+                return redirect(url_for("login"))
+            if user.get("role") not in allowed_roles:
+                if request.path.startswith("/api/"):
+                    return jsonify({"error": f"Access denied for role '{user.get('role')}'"}), 403
+                return redirect(url_for("page_dashboard"))
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
 
 
 def get_fk_options(conn: sqlite3.Connection) -> dict:
@@ -340,48 +388,73 @@ def _render_page(template_name: str, active_page: str):
 
 
 @app.route("/")
+def root_redirect():
+    if _resolve_session_user():
+        return redirect(url_for("page_dashboard"))
+    return redirect(url_for("login"))
+
+
+@app.route("/login")
+def login():
+    return _render_page("login.html", "login")
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
 @app.route("/dashboard")
+@login_required
 def page_dashboard():
     return _render_page("dashboard.html", "dashboard")
 
 
-@app.route("/login")
-def page_login():
-    return _render_page("login.html", "login")
-
-
 @app.route("/reports")
+@login_required
 def page_reports():
     return _render_page("reports.html", "reports")
 
 
 @app.route("/file-fir")
+@login_required
 def page_file_fir():
     return _render_page("file_fir.html", "file-fir")
 
 
 @app.route("/workbench")
+@login_required
+@roles_required("officer", "admin")
 def page_workbench():
     return _render_page("workbench.html", "workbench")
 
 
 @app.route("/db-manager")
+@login_required
+@roles_required("admin")
 def page_db_manager():
     return _render_page("db_manager.html", "db-manager")
 
 
 @app.route("/sql-console")
+@login_required
+@roles_required("admin")
 def page_sql_console():
     return _render_page("sql_console.html", "sql-console")
 
 
 @app.route("/reports/<int:report_id>/print")
+@login_required
 def printable_fir_page(report_id: int):
     conn = get_db()
     try:
+        user = get_active_user(conn)
         fir = timed_fetchone(conn, "Printable FIR Summary", "SELECT * FROM vw_full_fir_summary WHERE report_id = ?;", (report_id,))
         if not fir:
             return "FIR Record Not Found", 404
+        if user.get("role") == "citizen" and fir["reporter_id"] != user["user_id"]:
+            return redirect(url_for("page_dashboard"))
         persons = timed_fetchall(
             conn,
             "Printable Persons",
@@ -460,23 +533,28 @@ def api_auth_session():
             ORDER BY CASE u.role WHEN 'admin' THEN 1 WHEN 'officer' THEN 2 ELSE 3 END, u.user_id ASC;
             """,
         )
-        return jsonify({"user": user, "personas": personas, "sql_stream": list(RECENT_SQL_STREAM)})
+        return jsonify({"user": user or None, "authenticated": bool(user), "personas": personas, "sql_stream": list(RECENT_SQL_STREAM)})
     finally:
         conn.close()
 
 
 @app.route("/api/auth/switch", methods=["POST"])
+@app.route("/api/demo-login", methods=["POST"])
 def api_auth_switch():
     data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
-    if not user_id:
-        return jsonify({"error": "user_id is required"}), 400
+    role = (data.get("role") or "").strip().lower()
     conn = get_db()
     try:
-        row = conn.execute("SELECT user_id FROM users WHERE user_id = ?;", (user_id,)).fetchone()
+        if user_id:
+            row = conn.execute("SELECT user_id FROM users WHERE user_id = ?;", (user_id,)).fetchone()
+        elif role in ("citizen", "officer", "admin"):
+            row = conn.execute("SELECT user_id FROM users WHERE role = ? ORDER BY user_id ASC LIMIT 1;", (role,)).fetchone()
+        else:
+            return jsonify({"error": "user_id or valid role is required"}), 400
         if not row:
             return jsonify({"error": "User not found"}), 404
-        session["user_id"] = int(user_id)
+        session["user_id"] = int(row["user_id"])
         user = get_active_user(conn)
         return jsonify({"user": user, "sql_stream": list(RECENT_SQL_STREAM)})
     finally:
@@ -484,6 +562,7 @@ def api_auth_switch():
 
 
 @app.route("/api/auth/login", methods=["POST"])
+@app.route("/api/login", methods=["POST"])
 def api_auth_login():
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
@@ -535,6 +614,7 @@ def api_auth_register():
 # ============================================================================
 
 @app.route("/api/meta", methods=["GET"])
+@login_required
 def api_meta():
     conn = get_db()
     try:
@@ -564,6 +644,7 @@ def api_meta():
 
 
 @app.route("/api/analytics", methods=["GET"])
+@login_required
 def api_analytics():
     conn = get_db()
     try:
@@ -650,6 +731,7 @@ def api_analytics():
 # ============================================================================
 
 @app.route("/api/reports", methods=["GET"])
+@login_required
 def api_list_reports():
     conn = get_db()
     try:
@@ -664,6 +746,10 @@ def api_list_reports():
 
         where_clauses = ["1=1"]
         params: list = []
+
+        if user.get("role") == "citizen":
+            where_clauses.append("reporter_id = ?")
+            params.append(user["user_id"])
 
         if status != "ALL":
             where_clauses.append("status = ?")
@@ -716,6 +802,7 @@ def api_list_reports():
 
 
 @app.route("/api/reports", methods=["POST"])
+@login_required
 def api_create_report():
     conn = get_db()
     try:
@@ -832,12 +919,16 @@ def api_create_report():
 
 
 @app.route("/api/reports/<int:report_id>", methods=["GET"])
+@login_required
 def api_get_report_dossier(report_id: int):
     conn = get_db()
     try:
+        user = get_active_user(conn)
         fir = timed_fetchone(conn, "Fetch FIR Dossier", "SELECT * FROM vw_full_fir_summary WHERE report_id = ?;", (report_id,))
         if not fir:
             return jsonify({"error": "FIR not found"}), 404
+        if user.get("role") == "citizen" and fir["reporter_id"] != user["user_id"]:
+            return jsonify({"error": "Access denied: citizens can only view their own FIR dossiers"}), 403
         return jsonify(_load_dossier_payload(conn, fir))
     finally:
         conn.close()
@@ -913,6 +1004,8 @@ def _load_dossier_payload(conn: sqlite3.Connection, fir: dict) -> dict:
 
 
 @app.route("/api/reports/<int:report_id>/status", methods=["PUT"])
+@login_required
+@roles_required("officer", "admin")
 def api_update_report_status(report_id: int):
     data = request.get_json(silent=True) or {}
     new_status = data.get("status")
@@ -982,6 +1075,8 @@ def api_update_report_status(report_id: int):
 # ============================================================================
 
 @app.route("/api/reports/<int:report_id>/persons", methods=["POST"])
+@login_required
+@roles_required("officer", "admin")
 def api_add_person(report_id: int):
     data = request.get_json(silent=True) or {}
     person_type = data.get("person_type")
@@ -1023,6 +1118,7 @@ def api_add_person(report_id: int):
 # ============================================================================
 
 @app.route("/api/reports/<int:report_id>/evidence", methods=["POST"])
+@login_required
 def api_upload_evidence(report_id: int):
     if "file" not in request.files:
         return jsonify({"error": "Multipart file field 'file' is required"}), 400
@@ -1074,6 +1170,7 @@ def api_upload_evidence(report_id: int):
 
 
 @app.route("/api/evidence/<int:evidence_id>/verify", methods=["GET"])
+@login_required
 def api_verify_evidence(evidence_id: int):
     conn = get_db()
     try:
@@ -1113,6 +1210,8 @@ def api_verify_evidence(evidence_id: int):
 
 
 @app.route("/api/evidence/<int:evidence_id>/custody", methods=["POST"])
+@login_required
+@roles_required("officer", "admin")
 def api_add_custody_log(evidence_id: int):
     data = request.get_json(silent=True) or {}
     action = data.get("action")
@@ -1148,6 +1247,8 @@ def api_add_custody_log(evidence_id: int):
 # ============================================================================
 
 @app.route("/api/sql/query", methods=["POST"])
+@login_required
+@roles_required("admin")
 def api_run_readonly_sql():
     data = request.get_json(silent=True) or {}
     sql = (data.get("sql") or "").strip()
@@ -1230,6 +1331,8 @@ def _coerce_column_value(col_meta: dict, raw_val, is_update: bool = False):
 
 
 @app.route("/api/admin/tables", methods=["GET"])
+@login_required
+@roles_required("admin")
 def api_admin_list_tables():
     conn = get_db()
     try:
@@ -1250,6 +1353,8 @@ def api_admin_list_tables():
 
 
 @app.route("/api/admin/table/<table_name>", methods=["GET"])
+@login_required
+@roles_required("admin")
 def api_admin_get_table(table_name: str):
     if table_name not in TABLE_REGISTRY:
         return jsonify({"error": f"Unknown table '{table_name}'"}), 404
@@ -1286,6 +1391,8 @@ def api_admin_get_table(table_name: str):
 
 
 @app.route("/api/admin/table/<table_name>", methods=["POST"])
+@login_required
+@roles_required("admin")
 def api_admin_insert_row(table_name: str):
     if table_name not in TABLE_REGISTRY:
         return jsonify({"error": f"Unknown table '{table_name}'"}), 404
@@ -1359,6 +1466,8 @@ def api_admin_insert_row(table_name: str):
 
 
 @app.route("/api/admin/table/<table_name>/<int:pk_id>", methods=["PUT"])
+@login_required
+@roles_required("admin")
 def api_admin_update_row(table_name: str, pk_id: int):
     if table_name not in TABLE_REGISTRY:
         return jsonify({"error": f"Unknown table '{table_name}'"}), 404
@@ -1415,6 +1524,8 @@ def api_admin_update_row(table_name: str, pk_id: int):
 
 
 @app.route("/api/admin/table/<table_name>/<int:pk_id>", methods=["DELETE"])
+@login_required
+@roles_required("admin")
 def api_admin_delete_row(table_name: str, pk_id: int):
     if table_name not in TABLE_REGISTRY:
         return jsonify({"error": f"Unknown table '{table_name}'"}), 404
